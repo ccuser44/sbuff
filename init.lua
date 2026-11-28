@@ -1,6 +1,6 @@
 --[[lit-meta
 	name = "ccuser44/sbuff"
-	version = "1.0.3"
+	version = "1.0.4"
 	description = "Socket Buffer. Buffered schema like reader for sockets. Supports the Lua string.pack format"
 	tags = { "buffer", "binary", "protocol", "socket" }
 	license = "MIT"
@@ -30,7 +30,7 @@ end
 
 local function readBuffLen(buff, n)
 	while buff.strlen < n do
-		coroutine.yield()
+		assertCoroutine(coroutine.yield())
 	end
 
 	local raw = table.concat(buff)
@@ -44,7 +44,7 @@ end
 
 local function readBuffLenMemCpy(buff, n, dest)
 	while buff.strlen < n do
-		coroutine.yield()
+		assertCoroutine(coroutine.yield())
 	end
 
 	local lastI, remainder, len = 1, n, #buff
