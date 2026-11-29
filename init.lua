@@ -1,6 +1,6 @@
 --[[lit-meta
 	name = "ccuser44/sbuff"
-	version = "1.0.4"
+	version = "1.0.5"
 	description = "Socket Buffer. Buffered schema like reader for sockets. Supports the Lua string.pack format"
 	tags = { "buffer", "binary", "protocol", "socket" }
 	license = "MIT"
@@ -29,15 +29,32 @@ local function assertCoroutine(status, err)
 end
 
 local function readBuffLen(buff, n)
-	while buff.strlen < n do
-		assertCoroutine(coroutine.yield())
+	local trail = nil
+
+	if buff.strlen < n then
+		repeat
+			assertCoroutine(coroutine.yield())
+		until buff.strlen >= n
+	elseif buff.strlen > n * 2 then
+		local len = 0
+
+		for i = buff.head, buff.trail do
+			len = len + #buff[i]
+
+			if len >= n then
+				trail = i
+				break
+			end
+		end
 	end
 
-	local raw = table.concat(buff)
+	local raw, max, realTrail, head = table.concat(buff, buff.head, trail or buff.trail), buff.maxTrail, buff.trail, buff.head
 	table.clear(buff)
+
 	local result = raw:sub(1, n)
-	table.insert(buff, raw:sub(n + 1))
-	buff.strlen = #buff[1]
+	buff.head, buff.trail, buff.maxTrail = trail and trail + 1 or 1, trail and realTrail or 1, max
+	buff[buff.head] = raw:sub(n + 1)
+	buff.strlen = #buff[buff.head]
 
 	return result
 end
@@ -47,9 +64,9 @@ local function readBuffLenMemCpy(buff, n, dest)
 		assertCoroutine(coroutine.yield())
 	end
 
-	local lastI, remainder, len = 1, n, #buff
+	local lastI, remainder, len = buff.head, n, buff.trail
 
-	for i = 1, #buff do
+	for i = 1, len do
 		local v = buff[i]
 
 		if v ~= "" then
@@ -72,21 +89,18 @@ local function readBuffLenMemCpy(buff, n, dest)
 
 	if buff[lastI] then
 		buff[lastI] = string.sub(buff[lastI], remainder + 1)
-	end
-
-	if lastI ~= len or buff[lastI] then
-		table.move(buff, lastI, len, 1)
-
-		for i = len - lastI + 2, len do
-			buff[i] = nil
-		end
+		buff.head = lastI
+	elseif lastI ~= len then
+		buff.head = lastI + 1
+	else
+		buff.head, buff.trail = 1, 0
 	end
 
 	buff.strlen = buff.strlen - n
 end
 
 local function findNullStr(buff, last)
-	for i = last + 1, #buff do
+	for i = last + 1, buff.trail do
 		local found = string.find(buff[i], "\0", 1, true)
 
 		if found then
@@ -98,11 +112,11 @@ local function findNullStr(buff, last)
 		end
 	end
 
-	return #buff, nil
+	return buff.trail, nil
 end
 
 local function readBuffStr(buff)
-	local checkIdx, foundIdx = findNullStr(buff, 0)
+	local checkIdx, foundIdx = findNullStr(buff, buff.head - 1)
 
 	while not foundIdx do
 		assertCoroutine(coroutine.yield())
@@ -113,12 +127,12 @@ local function readBuffStr(buff)
 end
 
 local function writeSocket(self, schema, ...)
-	assert(not self.destroyed and not self._destroyed, "Cannot write to a closed socket!") -- Prevent a really granly LibUV bug where writing to a closed socket causes a hard to debug program crash
+	assert(not self.destroyed and not self._destroyed, "Cannot write to a closed socket!")
 	self:write(string.pack(schema, ...))
 end
 
 local function readSocket(self, schema, buff)
-	assert(not self.destroyed and not self._destroyed, "Cannot write to a closed socket!") -- Prevent a really granly LibUV bug where writing to a closed socket causes a hard to debug program crash
+	assert(not self.destroyed and not self._destroyed, "Cannot write to a closed socket!")
 	local schemas = string.split(schema, "s")
 	local data = table.new(#schemas + #schema - #string.gsub(schema, "z", ""), 0)
 	local endian = ""
@@ -148,13 +162,12 @@ local function disconnectSocket(socket)
 end
 
 local function destroySocket(socket)
-	if not socket.destroyed and not socket._destroyed then
-		disconnectSocket(socket)
-		socket:destroy()
-	end
+	disconnectSocket(socket)
+	socket:destroy()
 end
 
-local function connectSocket(socket, buff) -- TODO: Add an optional timeout
+local function connectSocket(socket, buff)
+	buff.strlen, buff.head, buff.trail, buff.maxTrail = buff.strlen or 0, buff.head or 1, buff.trail or 0, buff.maxTrail or 1
 	local co, errors = assert(coroutine.running(), "No available co-routine to buffer packets"), 0
 
 	socket:on("connect", function()
@@ -171,12 +184,17 @@ local function connectSocket(socket, buff) -- TODO: Add an optional timeout
 			print("received data:", string.format(string.rep("%02x", #data, " "), string.byte(data, 1, #data)), "len:", #data)
 		end
 
-		table.insert(buff, data)
-		buff.strlen, errors = buff.strlen + #data, 0
+		if not buff[1] and buff.trail + 1 > buff.maxTrail then
+			table.move(buff, buff.head, buff.trail, 1)
+			buff.maxTrail, buff.trail, buff.head = buff.trail + 1, buff.trail - buff.head, 1
+		end
+
+		buff.trail = buff.trail + 1
+		buff[buff.trail], buff.strlen, errors = data, buff.strlen + #data, 0
 		coroutine.resume(co, true)
 	end)
 
-	socket:on("end", function()
+	socket:once("end", function()
 		if ENABLE_DEBUGGING then
 			print("client disconnected")
 		end
@@ -198,7 +216,7 @@ local function connectSocket(socket, buff) -- TODO: Add an optional timeout
 		end
 	end)
 
-	socket:on("close", function()
+	socket:once("close", function()
 		if ENABLE_DEBUGGING then
 			print("CLOSE")
 		end
